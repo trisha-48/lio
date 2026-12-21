@@ -1,22 +1,47 @@
 import numpy as np 
-from state_and_dynamics import(State, IMUInput, get_f, df_dx, df_dw, process_noise_cov, S2_Bx, hat)
-
+from state_and_dynamics import(State, get_f, df_dx, df_dw, S2_Bx, hat)
+from common_lib import(NUM_MATCH_POINTS, esti_plane)
 EPSI = 0.001 
 
 def exp_SO3(phi):
+    phi = np.asarray(phi, dtype=float).reshape(3)
     theta = np.linalg.norm(phi)
+    phi_hat = hat(phi)
     if theta < 1e-10:
-        return np.eye(3) + hat(phi)
+        return np.eye(3) + phi_hat + 0.5 * (phi_hat @ phi_hat)
     A = np.sin(theta)/theta
-    B = (1-np.cos(theta)) / theta**2
-    return (np.eye(3) + A * hat(phi) + B*(hat(phi)@hat(phi)))
+    B = (1.0 - np.cos(theta)) / (theta ** 2)
+    return np.eye(3) + A * phi_hat + B * (phi_hat @ phi_hat)
 
 def log_SO3(R):
+    R = np.asarray(R, dtype=float).reshape(3, 3)
     cos_theta = np.clip((np.trace(R)-1)/2, -1.0, 1.0)
     theta = np.arccos(cos_theta)
 
     if theta < 1e-10:
         return np.zeros(3)
+
+    if np.pi - theta < 1e-6:
+        axis = np.sqrt(np.maximum((np.diag(R) + 1.0) / 2.0, 0.0))
+        largest = np.argmax(axis)
+        if axis[largest] < 1e-10:
+            return np.zeros(3)
+        if largest == 0:
+            axis[1] = np.copysign(axis[1], R[0, 1] + R[1, 0])
+            axis[2] = np.copysign(axis[2], R[0, 2] + R[2, 0])
+
+        elif largest == 1:
+            axis[0] = np.copysign(axis[0], R[0, 1] + R[1, 0])
+            axis[2] = np.copysign(axis[2], R[1, 2] + R[2, 1])
+
+        else:
+            axis[0] = np.copysign(axis[0], R[0, 2] + R[2, 0])
+            axis[1] = np.copysign(axis[1], R[1, 2] + R[2, 1])
+
+        axis_norm = np.linalg.norm(axis)
+        if axis_norm < 1e-10:
+            return np.zeros(3)
+        return theta * axis / axis_norm
 
     return (
         theta / (2 * np.sin(theta))
@@ -37,11 +62,12 @@ class DynamicShareData:
 class ESEKF:
     def __init__(self, dim=24):
         if dim not in (23, 24, 27):
-            raise ValueError("Unsupported state dimension")
+            raise ValueError("Supported state dimensions are 23, 24 and 27.")
         self.dim = dim
         self.is_grav_S2 = (dim ==23)
         self.x = State()
-        self.p = np.eye(dim)
+        self.P = np.eye(dim)
+        self._current_converge = True
 
     def get_x(self):
         return self.x
@@ -53,9 +79,13 @@ class ESEKF:
         self.x = input_state
 
     def change_P(self, input_cov):
-        self.P = input_cov
+        input_cov = np.asarray(input_cov, dtype=float)
+        if input_cov.shape != (self.dim, self.dim):
+            raise ValueError("Covariance matrix has an incorrect shape.")
+        self.P = input_cov.copy()
 
     def propagate(self, x, f):
+        f = np.asarray(f, dtype=float).reshape(self.dim)
         x_new =State()
         x_new.pos = x.pos + f[0:3]
         x_new.rot = (x.rot @ exp_SO3(f[3:6]))
@@ -64,16 +94,16 @@ class ESEKF:
         x_new.vel = x.vel + f[12:15]
         x_new.bg = x.bg + f[15:18]
         x_new.ba = x.ba + f[18:21]
-        x_new.grav = x.grav.copy()
-        x_new.bv = x.bv.copy()
+        x_new.grav = x.grav.copy()   
 
         if self.dim == 27:
             x_new.bv = x.bv + f[24:27]
+        else: x_new.bv = x.bv.copy()
 
         return x_new
 
     def compensate(self, x, f, extrinsic_est):
-
+        f = np.asarray(f, dtype=float).reshape(self.dim)
         x_new = State()
         rot_error = exp_SO3(f[3:6])
         x_new.rot = rot_error @ x.rot
@@ -98,7 +128,8 @@ class ESEKF:
             x_new.grav = x.grav + f[21:24]
 
         elif self.dim == 23:
-            x_new.grav = (exp_SO3(S2_Bx(x.grav) @ f[21:23]) @ x.grav)
+            gravity_increment = S2_Bx(x.grav) @ f[21:23]
+            x_new.grav = (exp_SO3(gravity_increment) @ x.grav)
 
         else:
             x_new.grav = x.grav.copy()
@@ -108,6 +139,10 @@ class ESEKF:
         return x_new
 
     def predict(self, dt, Q, imu, extrinsic_est):
+        Q = np.asarray(Q, dtype=float)
+
+        if Q.shape != (12, 12):
+            raise ValueError("Process noise covariance Q must be 12 x 12.")
         f = get_f(self.x, imu, self.dim)
         f_x = df_dx(self.x, imu, self.dim, extrinsic_est)
         f_w = df_dw(self.x, imu, self.dim)
@@ -145,16 +180,6 @@ class ESEKF:
         error[0:3] = ( x1.pos - rot_err @ x2.pos)
         error[3:6] = log_SO3(rot_err)
 
-        if extrinsic_est:
-
-            tmp = (x2.rot @ x1.offset_R_L_I @ x2.offset_R_L_I.T @ x2.rot.T)
-            error[6:9] = log_SO3(tmp)
-
-            error[9:12] = ((np.eye(3) - tmp) @ x2.pos 
-                           + x2.rot @ x1.offset_T_L_I
-                           - tmp @ x2.rot @ x2.offset_T_L_I)
-
-
         error[6:9] = log_SO3(x2.offset_R_L_I.T @ x1.offset_R_L_I)
         error[9:12] = (x1.offset_T_L_I - x2.offset_T_L_I)
         error[12:15] = ( x1.vel - rot_err @ x2.vel)
@@ -170,11 +195,15 @@ class ESEKF:
         return error
 
     #LiDAR 
-    def h_share_model(self, feats_down_body, nearest_points, extrinsic_est, nearest_search=None, fit_plane=None):
+    def h_share_model(self, feats_down_body, nearest_points, extrinsic_est, nearest_search=None, converge= True):
 
         feats = np.asarray( feats_down_body, dtype=float)
-
+        if feats.ndim != 2 or feats.shape[1] < 3:
+            raise ValueError("LiDAR features must have shape (N, 3) or (N, >=3).")
+       
         num_features = len(feats)
+        if len(nearest_points) != num_features:
+            raise ValueError("nearest_points must contain one entry per LiDAR feature.")
 
         selected_points = []
         selected_normals = []
@@ -190,23 +219,21 @@ class ESEKF:
 
             neighbours = nearest_points[i]
 
-            if self._current_converge and nearest_search is not None:
-                neighbours, distances = nearest_search(point_world,5)
+            if converge and nearest_search is not None:
+                neighbours, distances = nearest_search(point_world, NUM_MATCH_POINTS)
+                neighbours = np.asarray(neighbours, dtype=float)
+                distances = np.asarray(distances, dtype=float)
 
-                if len(neighbours) < 5:
+                if len(neighbours) < NUM_MATCH_POINTS:continue
+                if len(distances) < NUM_MATCH_POINTS:continue
+                if distances[NUM_MATCH_POINTS - 1] > 5:continue
+            else:
+                neighbours = np.asarray(neighbours,dtype=float)
+
+                if len(neighbours) < NUM_MATCH_POINTS:
                     continue
 
-                if distances[4] > 5:
-                    continue
-
-            if len(neighbours) < 5:
-                continue
-
-            if fit_plane is None:
-                raise NotImplementedError("A plane-fitting function is required.")
-
-            plane = fit_plane(neighbours, 0.1)
-
+            plane = esti_plane(neighbours, threshold=0.1)
             if plane is None:
                 continue
 
@@ -215,7 +242,10 @@ class ESEKF:
             pd2 = (normal @ point_world + plane[3])
 
             # Preserve the original correspondence threshold
-            s = (1 - 0.9 * abs(pd2) / np.sqrt(np.linalg.norm(point_body)))
+            point_norm = np.linalg.norm(point_body)
+            if point_norm < 1e-10:
+                continue
+            s = (1 - 0.9 * abs(pd2) / np.sqrt(point_norm))
 
             if s <= 0.9:
                 continue
@@ -254,20 +284,19 @@ class ESEKF:
 
         return data
 
-    def update_iterated_dyn_share_modified(self, R, feats_down_body, nearest_points, maximum_iter, extrinsic_est, nearest_search=None, fit_plane=None):
-
+    def update_iterated_dyn_share_modified(self, R, feats_down_body, nearest_points, maximum_iter, extrinsic_est, nearest_search=None):
+        if R <= 0:
+            raise ValueError("Measurement noise R must be positive.")
+        if maximum_iter < 1:
+            raise ValueError("maximum_iter must be at least 1.")
         x_propagated = self.x
-        P_propagated = self.P.copy()
         dx_new = np.zeros(self.dim)
 
         t = 0
         KH = np.zeros((self.dim, self.dim))
 
         for i in range(-1, maximum_iter):
-            dyn_share = DynamicShareData()
-            dyn_share.converge = (True if i == -1 else self._current_converge)
-            self._current_converge = dyn_share.converge
-            dyn_share = self.h_share_model( feats_down_body, nearest_points, extrinsic_est, nearest_search, fit_plane)
+            dyn_share = self.h_share_model( feats_down_body, nearest_points, extrinsic_est, nearest_search=nearest_search, converge=self._current_converge)
 
             if not dyn_share.valid:
                 continue
@@ -287,6 +316,8 @@ class ESEKF:
 
             self.x = self.compensate(self.x, dx, extrinsic_est)
             converged = (np.all(np.abs(dx) <= EPSI))
+
+            self._current_converge = converged
 
             if converged:
                 t += 1
