@@ -146,6 +146,22 @@ class Preprocess:
     @staticmethod
     def _cloud(rows: list) -> np.ndarray: return np.vstack(rows).astype(np.float64, copy=False) if rows else empty_cloud()
 
+    def _reset_scan_state(self):
+        self.pl_buff = [[] for _ in range(128)]
+        self.typess = [[] for _ in range(128)]
+        self.pl_surf = empty_cloud()
+        self.pl_corn = empty_cloud()
+        self.pl_full = empty_cloud()
+
+    @staticmethod
+    def _has_point_timestamps(points: list, field_name: str) -> bool:
+        values = []
+        for point in points:
+            try: value = float(_get(point, field_name, 0.0))
+            except (TypeError, ValueError): continue
+            if math.isfinite(value): values.append(value)
+        return len(values) >= 2 and (max(values) - min(values)) > 0.0
+
     def _require_feature_parameters(self):
         if self.disB is None:
             raise ValueError(
@@ -168,8 +184,7 @@ class Preprocess:
     # AVIA 
     def avia_handler(self, points: Iterable[Any]):
         pts = _records(points)
-        self.pl_surf, self.pl_corn, self.pl_full = empty_cloud(), empty_cloud(), empty_cloud()
-        self.pl_buff = [[] for _ in range(128)]
+        self._reset_scan_state()
         full = [point_row(0, 0, 0) for _ in pts]
 
         if self.feature_enabled:
@@ -178,7 +193,8 @@ class Preprocess:
                 p = pts[i]
                 line = int(_get(p, "line", 999))
                 tag = int(_get(p, "tag", 0))
-                if line >= self.N_SCANS or (tag & 0x30) not in (0x10, 0x00):continue
+                if not (0 <= line < self.N_SCANS) or (tag & 0x30) not in (0x10, 0x00):
+                    continue
                 row = point_row(_get(p, "x", 0), _get(p, "y", 0),
                                 _get(p, "z", 0), _get(p, "reflectivity", 0),
                                 float(_get(p, "offset_time", 0)) / 1e6)
@@ -197,7 +213,8 @@ class Preprocess:
                 p = pts[i]
                 line = int(_get(p, "line", 999))
                 tag = int(_get(p, "tag", 0))
-                if line >= self.N_SCANS or (tag & 0x30) not in (0x10, 0x00):continue
+                if not (0 <= line < self.N_SCANS) or (tag & 0x30) not in (0x10, 0x00):
+                    continue
                 valid_num += 1
                 if valid_num % self.point_filter_num: continue
                 row = point_row(_get(p, "x", 0), _get(p, "y", 0),
@@ -212,8 +229,7 @@ class Preprocess:
     #Ouster
     def oust64_handler(self, points: Iterable[Any]):
         pts = _records(points)
-        self.pl_surf, self.pl_corn = empty_cloud(), empty_cloud()
-        self.pl_full = empty_cloud()
+        self._reset_scan_state()
         if self.feature_enabled:
             self._require_feature_parameters()
             self.pl_buff = [[] for _ in range(128)]
@@ -257,13 +273,15 @@ class Preprocess:
 
     def velodyne_handler(self, points: Iterable[Any]):
         pts = _records(points)
-        self.pl_surf, self.pl_corn, self.pl_full = empty_cloud(), empty_cloud(), empty_cloud()
-        if not pts: return
+        self._reset_scan_state()
+        if not pts:
+            self.given_offset_time = False
+            return
         omega = 0.361 * self.SCAN_RATE
         first = [True] * self.N_SCANS
         yaw_first = [0.0] * self.N_SCANS
         time_last = [0.0] * self.N_SCANS
-        self.given_offset_time = float(_get(pts[-1], "time", 0)) > 0
+        self.given_offset_time = self._has_point_timestamps(pts, "time")
 
         if self.feature_enabled:
             self._require_feature_parameters()
@@ -298,7 +316,7 @@ class Preprocess:
     #RS32 
     def rs_handler(self, points: Iterable[Any]):
         pts = _records(points)
-        self.pl_surf = empty_cloud()
+        self._reset_scan_state()
         if not pts:
             self.given_offset_time = False
             return
@@ -306,7 +324,7 @@ class Preprocess:
         first = [True] * self.N_SCANS
         yaw_first = [0.0] * self.N_SCANS
         time_last = [0.0] * self.N_SCANS
-        self.given_offset_time = float(_get(pts[-1], "timestamp", 0)) > 0
+        self.given_offset_time = self._has_point_timestamps(pts, "timestamp")
         surf = []
         first_timestamp = float(_get(pts[0], "timestamp", 0))
 
@@ -324,15 +342,10 @@ class Preprocess:
 
     def give_feature(self, pl: list, types: list):
         n = len(pl)
-        if n == 0:
-            return
-
+        if n == 0: return
         head = 0
-        while head < n and types[head].range < self.blind:
-            head += 1
-        if head >= n:
-            return
-
+        while head < n and types[head].range < self.blind: head += 1
+        if head >= n: return
         plsize2 = max(n - self.group_size, 0)
         curr_direct = np.zeros(3)
         last_direct = np.zeros(3)
@@ -344,7 +357,6 @@ class Preprocess:
                 continue
 
             plane_type, i_nex, curr_direct = self.plane_judge(pl, types, i)
-
             if plane_type == 1:
                 for j in range(i, min(i_nex + 1, n)):
                     types[j].ftype = (
@@ -392,53 +404,37 @@ class Preprocess:
                     if denom > 0.0 else 0.0
                 )
 
-                if types[i].angle[side] < self.jump_up_limit:
-                    types[i].edj[side] = E_jump.Nr_180
-                elif types[i].angle[side] > self.jump_down_limit:
-                    types[i].edj[side] = E_jump.Nr_zero
+                if types[i].angle[side] < self.jump_up_limit: types[i].edj[side] = E_jump.Nr_180
+                elif types[i].angle[side] > self.jump_down_limit: types[i].edj[side] = E_jump.Nr_zero
 
             if vecs[0] is not None and vecs[1] is not None:
                 denom = np.linalg.norm(vecs[0]) * np.linalg.norm(vecs[1])
-                if denom > 0.0:
-                    types[i].intersect = float( np.dot(vecs[0], vecs[1]) / denom)
+                if denom > 0.0: types[i].intersect = float( np.dot(vecs[0], vecs[1]) / denom)
             prev, nxt = types[i].edj
 
-            if (prev == E_jump.Nr_nor and nxt == E_jump.Nr_zero
-                    and types[i].dista > 0.0225
-                    and types[i].dista > 4 * types[i - 1].dista):
-                if (types[i].intersect > self.cos160
-                        and self.edge_jump_judge(types, i, Surround.Prev)):
+            if (prev == E_jump.Nr_nor and nxt == E_jump.Nr_zero and types[i].dista > 0.0225 and types[i].dista > 4 * types[i - 1].dista):
+                if (types[i].intersect > self.cos160 and self.edge_jump_judge(types, i, Surround.Prev)):
                     types[i].ftype = Feature.Edge_Jump
 
-            elif (prev == E_jump.Nr_zero and nxt == E_jump.Nr_nor
-                    and types[i - 1].dista > 0.0225
-                    and types[i - 1].dista > 4 * types[i].dista):
-                if (types[i].intersect > self.cos160
-                        and self.edge_jump_judge(types, i, Surround.Next)):
+            elif (prev == E_jump.Nr_zero and nxt == E_jump.Nr_nor and types[i - 1].dista > 0.0225 and types[i - 1].dista > 4 * types[i].dista):
+                if (types[i].intersect > self.cos160 and self.edge_jump_judge(types, i, Surround.Next)):
                     types[i].ftype = Feature.Edge_Jump
 
             elif prev == E_jump.Nr_nor and nxt == E_jump.Nr_inf:
-                if self.edge_jump_judge(types, i, Surround.Prev):
-                    types[i].ftype = Feature.Edge_Jump
+                if self.edge_jump_judge(types, i, Surround.Prev): types[i].ftype = Feature.Edge_Jump
 
             elif prev == E_jump.Nr_inf and nxt == E_jump.Nr_nor:
-                if self.edge_jump_judge(types, i, Surround.Next):
-                    types[i].ftype = Feature.Edge_Jump
+                if self.edge_jump_judge(types, i, Surround.Next): types[i].ftype = Feature.Edge_Jump
 
-            elif (prev > E_jump.Nr_nor and nxt > E_jump.Nr_nor
-                    and types[i].ftype == Feature.Nor):
+            elif (prev > E_jump.Nr_nor and nxt > E_jump.Nr_nor and types[i].ftype == Feature.Nor):
                 types[i].ftype = Feature.Wire
 
         for i in range(head + 1, n - 1):
-            if (types[i].range < self.blind
-                    or types[i - 1].range < self.blind
-                    or types[i + 1].range < self.blind):
-                continue
+            if (types[i].range < self.blind or types[i - 1].range < self.blind or types[i + 1].range < self.blind): continue
             if types[i - 1].dista < 1e-8 or types[i].dista < 1e-8: continue
             if types[i].ftype == Feature.Nor:
                 ratio = ( max(types[i - 1].dista, types[i].dista)/ min(types[i - 1].dista, types[i].dista))
-                if (types[i].intersect < self.smallp_intersect
-                        and ratio < self.smallp_ratio):
+                if (types[i].intersect < self.smallp_intersect and ratio < self.smallp_ratio):
                     if types[i - 1].ftype == Feature.Nor: types[i - 1].ftype = Feature.Real_Plane
                     if types[i + 1].ftype == Feature.Nor: types[i + 1].ftype = Feature.Real_Plane
                     types[i].ftype = Feature.Real_Plane
@@ -454,8 +450,7 @@ class Preprocess:
                     last_surface = -1
             else:
                 if types[j].ftype in (Feature.Edge_Jump, Feature.Edge_Plane): corn.append(pl[j].copy())
-                if last_surface != -1 and j > last_surface:
-                    surf.append( np.mean(np.vstack(pl[last_surface:j]), axis=0))
+                if last_surface != -1 and j > last_surface: surf.append( np.mean(np.vstack(pl[last_surface:j]), axis=0))
                 last_surface = -1
 
         if surf: self.pl_surf = np.vstack((self.pl_surf, self._cloud(surf)))
@@ -526,11 +521,9 @@ class Preprocess:
 
     def edge_jump_judge(self, types: list, i: int, nor_dir: Surround) -> bool:
         if nor_dir == Surround.Prev:
-            if types[i - 1].range < self.blind or types[i - 2].range < self.blind:
-                return False
+            if types[i - 1].range < self.blind or types[i - 2].range < self.blind:return False
         else:
-            if types[i + 1].range < self.blind or types[i + 2].range < self.blind:
-                return False
+            if types[i + 1].range < self.blind or types[i + 2].range < self.blind:return False
 
         d1 = types[i + int(nor_dir) - 1].dista
         d2 = types[i + 3 * int(nor_dir) - 2].dista
