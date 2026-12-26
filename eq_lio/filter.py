@@ -157,7 +157,15 @@ class ESEKF:
         feats = np.asarray(feats_down_body, dtype=float)
         if feats.ndim != 2 or feats.shape[1] < 3: raise ValueError("LiDAR features must have shape (N, 3) or (N, >=3).")
         num_features = len(feats)
-        if len(nearest_points) != num_features: raise ValueError("nearest_points must contain one entry per feature.")
+        if nearest_search is None:
+            if len(nearest_points) != num_features:
+                raise ValueError("nearest_points must contain one entry per feature when nearest_search is not provided.")
+        else:
+            if not isinstance(nearest_points, list):
+                raise TypeError("nearest_points must be a mutable list when nearest_search is provided.")
+            if len(nearest_points) == 0: nearest_points.extend([None] * num_features)
+            elif len(nearest_points) != num_features:
+                raise ValueError("nearest_points must either be empty or contain one entry per feature.")
         selected_points = []
         selected_normals = []
         selected_residuals = []
@@ -168,19 +176,23 @@ class ESEKF:
             point_I = (self.x.offset_R_L_I @ point_body + self.x.offset_T_L_I)
             # IMU frame -> World frame.
             point_world = (self.x.rot @ point_I + self.x.pos)
-            neighbours = nearest_points[i]
 
-            if converge and nearest_search is not None:
+            cached_neighbours = nearest_points[i]
+            needs_search = (nearest_search is not None and (converge or cached_neighbours is None))
+
+            if needs_search:
                 neighbours, distances = nearest_search(point_world, NUM_MATCH_POINTS)
                 neighbours = np.asarray(neighbours, dtype=float)
-                distances = np.asarray(distances, dtype=float)
+                distances = np.asarray(distances, dtype=float).reshape(-1)
                 if len(neighbours) < NUM_MATCH_POINTS: continue
                 if len(distances) < NUM_MATCH_POINTS: continue
                 if distances[NUM_MATCH_POINTS - 1] > 5: continue
-                try: nearest_points[i] = neighbours
-                except (TypeError, IndexError): pass
+                nearest_points[i] = neighbours
+
             else:
-                neighbours = np.asarray(neighbours, dtype=float)
+                if cached_neighbours is None:
+                    raise ValueError("No cached correspondences are available for this feature, and nearest-neighbour search cannot be performed.")
+                neighbours = np.asarray(cached_neighbours, dtype=float)
                 if len(neighbours) < NUM_MATCH_POINTS: continue
 
             plane = esti_plane(neighbours, threshold=0.1)
@@ -226,10 +238,17 @@ class ESEKF:
     def update_iterated_dyn_share_modified(self, R, feats_down_body, nearest_points, maximum_iter, extrinsic_est, nearest_search=None):
         if R <= 0: raise ValueError("Measurement noise R must be positive.")
         if maximum_iter < 1: raise ValueError("maximum_iter must be at least 1.")
+        if nearest_search is not None:
+            if not isinstance(nearest_points, list):
+                raise TypeError("nearest_points must be a mutable list when nearest_search is provided.")
+            nearest_points.clear()
+
         x_propagated = self.x.copy()
         dx_new = np.zeros(self.dim)
         t = 0
         KH = np.zeros((self.dim, self.dim))
+        last_valid_KH = None
+        identity = np.eye(self.dim)
         for i in range(-1, maximum_iter):
             dyn_share = self.h_share_model(feats_down_body, nearest_points, extrinsic_est, nearest_search=nearest_search, converge=self._current_converge)
             if not dyn_share.valid:continue
@@ -237,12 +256,12 @@ class ESEKF:
             H = dyn_share.h_x
             HTH = np.zeros((self.dim, self.dim))
             HTH[0:12, 0:12] = H.T @ H
-            identity = np.eye(self.dim)
             P_inv = np.linalg.solve(self.P, identity)
             K_front_matrix = (HTH / R + P_inv)
             K_front = np.linalg.solve(K_front_matrix, identity)
             K = (K_front[:, 0:12] @ H.T / R)
             KH = K @ H
+            last_valid_KH = KH.copy()
             dx = (K @ dyn_share.h + (KH - identity) @ dx_new)
             self.x = self.compensate(self.x, dx, extrinsic_est)
             converged = np.all(np.abs(dx) <= EPSI)
@@ -253,5 +272,8 @@ class ESEKF:
                 self.P = ((identity - KH) @ self.P)
                 self.P = (0.5 * (self.P + self.P.T))
                 return
+        if last_valid_KH is not None:
+            self.P = ((identity - last_valid_KH) @ self.P)
+            self.P = (0.5 * (self.P + self.P.T))
 
         return
