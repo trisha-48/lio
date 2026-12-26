@@ -34,7 +34,6 @@ def _vector3(value: Any) -> np.ndarray:
     if arr.size != 3: raise ValueError("Expected a three-dimensional vector.")
     return arr.copy()
 
-
 def _stamp_seconds(imu: Any) -> float:
     header = _get(imu, "header")
     stamp = _get(header, "stamp") if header is not None else None
@@ -53,7 +52,6 @@ def _hat(v: np.ndarray) -> np.ndarray:
     x, y, z = np.asarray(v, dtype=float)
     return np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
 
-
 def _so3_exp(phi: np.ndarray) -> np.ndarray:
     phi = np.asarray(phi, dtype=float).reshape(3)
     theta = float(np.linalg.norm(phi))
@@ -71,7 +69,6 @@ def _state_vector(state: Any, name: str) -> np.ndarray: return np.asarray(getatt
 
 def _set_state_vector(state: Any, name: str, value: np.ndarray) -> None:
     setattr(state, name, np.asarray(value, dtype=float).reshape(3).copy())
-
 
 def _set_state_rotation(state: Any, value: np.ndarray) -> None:
     current = getattr(state, "rot", None)
@@ -189,19 +186,16 @@ class ImuProcess:
             self.mean_gyr += (cur_gyr - self.mean_gyr) / N
 
             self.cov_acc = (self.cov_acc * (N - 1.0) / N + (cur_acc - self.mean_acc) ** 2 / N)
-            self.cov_gyr = (self.cov_gyr * (N - 1.0) / N + (cur_gyr - self.mean_gyr) ** 2 / N / N * (N - 1))
+            self.cov_gyr = (self.cov_gyr * (N - 1.0) / N + (cur_gyr - self.mean_gyr) ** 2 / N)
             N += 1
 
         state = deepcopy(kf_state.get_x())
         norm_acc = float(np.linalg.norm(self.mean_acc))
-        if norm_acc == 0.0:
-            raise ValueError("Cannot initialise gravity: mean acceleration is zero.")
+        if norm_acc == 0.0: raise ValueError("Cannot initialise gravity: mean acceleration is zero.")
 
         _set_state_vector(state, "grav", -self.mean_acc / norm_acc * G_M_S2)
         _set_state_vector(state, "bg", self.mean_gyr)
         _set_state_vector(state, "offset_T_L_I", self.Lidar_T_wrt_IMU)
-
-        _set_state_rotation(state, self.Lidar_R_wrt_IMU)
         setattr(state, "offset_R_L_I", self.Lidar_R_wrt_IMU.copy())
 
         kf_state.change_x(state)
@@ -212,8 +206,7 @@ class ImuProcess:
     def UndistortPcl( self, meas: Any, kf_state: Any, pcl_out: np.ndarray, extrinsic_est: bool) -> np.ndarray:
         imu_samples = list(meas.imu)
         if not imu_samples:return pcl_out.copy()
-        if self.last_imu_ is None:
-            raise RuntimeError("last_imu_ is empty; IMU initialisation must run first.")
+        if self.last_imu_ is None: raise RuntimeError("last_imu_ is empty; IMU initialisation must run first.")
 
         v_imu = [self.last_imu_] + imu_samples
         imu_end_time = _stamp_seconds(v_imu[-1])
@@ -237,7 +230,9 @@ class ImuProcess:
         )
 
         last_imu_end = self.last_lidar_end_time_
-        input_data = IMUInput(np.zeros(3), np.zeros(3))
+        mean_norm = float(np.linalg.norm(self.mean_acc))
+        if mean_norm == 0.0: raise ValueError("mean_acc is zero; cannot scale IMU acceleration.")
+        input_data = IMUInput(_imu_acc(imu_samples[-1]) * G_M_S2 / mean_norm, _imu_gyr(imu_samples[-1]),)
         dt = 0.0
         for idx in range(len(v_imu) - 1):
             head, tail = v_imu[idx], v_imu[idx + 1]
@@ -247,11 +242,7 @@ class ImuProcess:
 
             angvel_avr = 0.5 * (_imu_gyr(head) + _imu_gyr(tail))
             acc_avr = 0.5 * (_imu_acc(head) + _imu_acc(tail))
-
-            mean_norm = float(np.linalg.norm(self.mean_acc))
-            if mean_norm == 0.0: raise ValueError("mean_acc is zero; cannot scale IMU acceleration.")
             acc_avr = acc_avr * G_M_S2 / mean_norm
-
             if head_t < last_imu_end: dt = tail_t - last_imu_end
             else: dt = tail_t - head_t
 
@@ -325,8 +316,7 @@ class ImuProcess:
         if getattr(meas, "lidar", None) is None: raise ValueError("MeasureGroup.lidar must not be None.")
 
         if self.imu_need_init_:
-            self.init_iter_num = self.IMU_init( meas, kf_state, self.init_iter_num, init_P)
-            self.imu_need_init_ = True
+            self.init_iter_num = self.IMU_init(meas, kf_state, self.init_iter_num, init_P)
             self.last_imu_ = list(meas.imu)[-1]
 
             if self.init_iter_num > MAX_INI_COUNT:
