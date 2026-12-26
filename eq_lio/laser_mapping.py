@@ -31,7 +31,7 @@ class MappingFrame:
     velocity: np.ndarray
     cloud_body: np.ndarray
     cloud_world: np.ndarray
-    effective_measurements: int
+    effective_measurements: Optional[int]
     map_size: int
 
 def _cloud8(cloud: Any) -> np.ndarray:
@@ -140,6 +140,8 @@ class MeasurementSynchronizer:
 
 
 class _TimestampAdjustedIMU:
+    header = None
+
     def __init__(self, original: Any, timestamp: float):
         self._original = original
         self.timestamp = float(timestamp)
@@ -155,7 +157,6 @@ class _TimestampAdjustedIMU:
 
     def __getattr__(self, name):
         if self._dict is not None and name in self._dict: return self._dict[name]
-        if name == "header": return None
         return getattr(self._original, name)
 
 class LaserMapping:
@@ -199,10 +200,8 @@ class LaserMapping:
         self.imu_processor = ImuProcess(process_noise_cov())
         self.synchronizer = MeasurementSynchronizer( time_offset_lidar_to_imu=time_offset_lidar_to_imu)
 
-        R_il = (np.eye(3) if extrinsic_rotation is None else
-                np.asarray(extrinsic_rotation, dtype=float).reshape(3, 3))
-        t_il = (np.zeros(3) if extrinsic_translation is None else
-                np.asarray(extrinsic_translation, dtype=float).reshape(3))
+        R_il = (np.eye(3) if extrinsic_rotation is None else np.asarray(extrinsic_rotation, dtype=float).reshape(3, 3))
+        t_il = (np.zeros(3) if extrinsic_translation is None else np.asarray(extrinsic_translation, dtype=float).reshape(3))
         self.imu_processor.set_param(t_il, R_il, np.full(3, gyr_cov), np.full(3, acc_cov), np.full(3, gyro_bias_cov), np.full(3, accel_bias_cov),)
 
         if init_P is None: init_P = np.ones(8, dtype=float)
@@ -211,12 +210,8 @@ class LaserMapping:
         self.init_covariance = np.diag( np.repeat(init_P, 3)[:self.filter.dim])
 
         if kd_tree is None:
-            try:
-                from ikd_tree import KDTree
-            except ImportError as exc:
-                raise ImportError(
-                    "Could not import KDTree from ikd_tree.py. Pass kd_tree=..."
-                ) from exc
+            try: from ikd_tree import KDTree
+            except ImportError as exc: raise ImportError("Could not import KDTree from ikd_tree.py. Pass kd_tree=...") from exc
             kd_tree = KDTree(box_length=self.filter_size_map)
         self.map = kd_tree
         self.map_initialized = False
@@ -230,7 +225,7 @@ class LaserMapping:
         self.ekf_initialized = False
         self.frames: list[MappingFrame] = []
         self.last_nearest_points: list[np.ndarray] = []
-        self.last_effective_measurements = 0
+        self.last_effective_measurements: Optional[int] = None
 
 
     def add_lidar_scan(self, timestamp: float, cloud: Any) -> None: self.synchronizer.add_lidar(timestamp, cloud)
@@ -249,22 +244,14 @@ class LaserMapping:
             self.imu_processor.first_lidar_time = self.first_lidar_time
             self.first_scan = False
             return None
-        undistorted = self.imu_processor.Process(
-            measurement,
-            self.filter,
-            np.empty((0, 8), dtype=float),
-            self.init_covariance,
-            self.extrinsic_est,
-        )
+        undistorted = self.imu_processor.Process(measurement, self.filter, np.empty((0, 8), dtype=float), self.init_covariance, self.extrinsic_est,)
         if undistorted is None: return None
         undistorted = _cloud8(undistorted)
         if len(undistorted) == 0: return None
 
         elapsed = measurement.lidar_beg_time - float(self.first_lidar_time)
         self.ekf_initialized = elapsed >= 0.1
-
         self._segment_local_map()
-
         down_body = _voxel_downsample( undistorted, self.filter_size_surf)
         if len(down_body) < 5: return None
 
@@ -273,7 +260,9 @@ class LaserMapping:
             down_world = _world_from_body(down_body, state)
             self._map_build(down_world)
             self.map_initialized = True
-            return self._make_frame( measurement.lidar_beg_time, down_body, down_world, 0)
+            frame = self._make_frame(measurement.lidar_beg_time, down_body, down_world, 0)
+            self.frames.append(frame)
+            return frame
 
         nearest_points = self._initial_neighbour_cache(down_body)
         self.last_nearest_points = nearest_points
@@ -302,8 +291,7 @@ class LaserMapping:
 
     def _nearest_search( self, point_world: np.ndarray, count: int) -> tuple[np.ndarray, np.ndarray]:
         result = self.map.Nearest_Search(np.asarray(point_world, dtype=float).reshape(3),int(count),)
-        if not isinstance(result, tuple) or len(result) < 2:
-            raise RuntimeError("KDTree.Nearest_Search must return (points, squared_distances).")
+        if not isinstance(result, tuple) or len(result) < 2: raise RuntimeError("KDTree.Nearest_Search must return (points, squared_distances).")
         points = np.asarray(result[0], dtype=float)
         distances = np.asarray(result[1], dtype=float).reshape(-1)
         if points.size == 0: return np.empty((0, 3)), np.empty(0)
@@ -374,11 +362,7 @@ class LaserMapping:
                 if index < len(nearest_points) else np.empty((0, 3))
             )
             if len(neighbours) > 0 and ekf_initialized:
-                voxel_center = (
-                    np.floor(point[:3] / self.filter_size_map)
-                    * self.filter_size_map
-                    + 0.5 * self.filter_size_map
-                )
+                voxel_center = (np.floor(point[:3] / self.filter_size_map) + 0.5) * self.filter_size_map
                 point_to_center = np.linalg.norm(point[:3] - voxel_center)
 
                 nearest = neighbours[0, :3]
@@ -391,24 +375,21 @@ class LaserMapping:
                     add_without_downsampling.append(point)
                     continue
 
+                # The original C++ compares voxel-centre distances only when
+                # all NUM_MATCH_POINTS (five) neighbours are available.
                 should_add = True
-                for neighbour in neighbours[:5]:
-                    if np.linalg.norm(neighbour[:3] - voxel_center) < point_to_center:
-                        should_add = False
-                        break
+                if len(neighbours) >= 5:
+                    for neighbour in neighbours[:5]:
+                        if np.linalg.norm(neighbour[:3] - voxel_center) < point_to_center:
+                            should_add = False
+                            break
                 if should_add: add_downsampled.append(point)
             else: add_downsampled.append(point)
 
-        if add_downsampled:
-            self.map.Add_Points(
-                np.asarray(add_downsampled, dtype=float), True
-            )
-        if add_without_downsampling:
-            self.map.Add_Points(
-                np.asarray(add_without_downsampling, dtype=float), False
-            )
+        if add_downsampled: self.map.Add_Points(np.asarray(add_downsampled, dtype=float), True)
+        if add_without_downsampling: self.map.Add_Points(np.asarray(add_without_downsampling, dtype=float), False)
 
-    def _make_frame(self, timestamp: float, cloud_body: np.ndarray, cloud_world: np.ndarray, effective: int,) -> MappingFrame:
+    def _make_frame(self, timestamp: float, cloud_body: np.ndarray, cloud_world: np.ndarray, effective: Optional[int],) -> MappingFrame:
         state = self.filter.get_x()
         return MappingFrame(
             timestamp=float(timestamp),
@@ -417,7 +398,7 @@ class LaserMapping:
             velocity=_state_vec(state, "vel").copy(),
             cloud_body=_cloud8(cloud_body),
             cloud_world=_cloud8(cloud_world),
-            effective_measurements=int(effective),
+            effective_measurements=(None if effective is None else int(effective)),
             map_size=self._map_size(),
         )
 
@@ -456,7 +437,7 @@ class LaserMapping:
         while next_lidar is not None or next_imu is not None:
             if next_imu is None or (
                 next_lidar is not None
-                and float(next_lidar[0]) <= _imu_time(next_imu)
+                and float(next_lidar[0]) <= (_imu_time(next_imu) - self.synchronizer.time_offset_lidar_to_imu)
             ):
                 self.add_lidar_scan(next_lidar[0], next_lidar[1])
                 next_lidar = next(lidar_iter, None)
@@ -466,13 +447,11 @@ class LaserMapping:
 
             while True:
                 frame = self.process_next()
-                if frame is None:
-                    break
+                if frame is None: break
 
         while True:
             frame = self.process_next()
-            if frame is None:
-                break
+            if frame is None: break
         return self.frames
 
 
