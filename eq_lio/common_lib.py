@@ -1,5 +1,4 @@
 import numpy as np
-
 PI_M = 3.14159265358
 G_M_S2 = 9.81
 NUM_MATCH_POINTS = 5
@@ -31,7 +30,6 @@ def set_pose6d(t, acc, gyro, vel, pos, R):
     pose.rot = R.flatten()
     return pose
 
-
 def calc_dist(p1, p2):
     p1 = np.asarray(p1, dtype=float)
     p2 = np.asarray(p2, dtype=float)
@@ -40,7 +38,6 @@ def calc_dist(p1, p2):
     p2 = p2[:3]
     return np.sum((p1 - p2) ** 2)
 
-
 def esti_plane(points, threshold=0.1):
     points = np.asarray(points, dtype=float)
     if (points.ndim != 2 or points.shape[0] < NUM_MATCH_POINTS or points.shape[1] < 3): return None
@@ -48,20 +45,19 @@ def esti_plane(points, threshold=0.1):
     if not np.all(np.isfinite(points)): return None
     A = points
     b = -np.ones(NUM_MATCH_POINTS)
-
     try: normvec, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
     except np.linalg.LinAlgError: return None
-
     if not np.all(np.isfinite(normvec)): return None
     n = np.linalg.norm(normvec)
     if not np.isfinite(n) or n < 1e-10: return None
-
     plane = np.zeros(4)
     plane[:3] = normvec / n
     plane[3] = 1.0 / n
-    distances = np.abs(points @ plane[:3] + plane[3])
 
+    distances = np.abs(points @ plane[:3] + plane[3])
     if not np.all(np.isfinite(distances)): return None
-    if np.any(distances > threshold): return None
+
+    if np.any(distances > threshold):
+        return None
 
     return plane
