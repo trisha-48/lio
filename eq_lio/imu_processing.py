@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 from collections import deque
 from copy import deepcopy
@@ -181,12 +180,12 @@ class ImuProcess:
         for imu in imu_samples:
             cur_acc = _imu_acc(imu)
             cur_gyr = _imu_gyr(imu)
-
             self.mean_acc += (cur_acc - self.mean_acc) / N
             self.mean_gyr += (cur_gyr - self.mean_gyr) / N
 
-            self.cov_acc = (self.cov_acc * (N - 1.0) / N + (cur_acc - self.mean_acc) ** 2 / N)
-            self.cov_gyr = (self.cov_gyr * (N - 1.0) / N + (cur_gyr - self.mean_gyr) ** 2 / N)
+            variance_weight = (N - 1.0) / (N * N)
+            self.cov_acc = ( self.cov_acc * (N - 1.0) / N + (cur_acc - self.mean_acc) ** 2 * variance_weight)
+            self.cov_gyr = ( self.cov_gyr * (N - 1.0) / N + (cur_gyr - self.mean_gyr) ** 2 * variance_weight)
             N += 1
 
         state = deepcopy(kf_state.get_x())
@@ -220,19 +219,13 @@ class ImuProcess:
         imu_state = deepcopy(kf_state.get_x())
         self.IMUpose.clear()
         self.IMUpose.append(
-            IMUPose( 0.0,
-                self.acc_s_last.copy(),
-                self.angvel_last.copy(),
-                _state_vector(imu_state, "vel"),
-                _state_vector(imu_state, "pos"),
-                _rotation_matrix(imu_state.rot),
-            )
-        )
+            IMUPose( 0.0,self.acc_s_last.copy(), self.angvel_last.copy(), _state_vector(imu_state, "vel"), _state_vector(imu_state, "pos"), _rotation_matrix(imu_state.rot),))
 
         last_imu_end = self.last_lidar_end_time_
         mean_norm = float(np.linalg.norm(self.mean_acc))
         if mean_norm == 0.0: raise ValueError("mean_acc is zero; cannot scale IMU acceleration.")
-        input_data = IMUInput(_imu_acc(imu_samples[-1]) * G_M_S2 / mean_norm, _imu_gyr(imu_samples[-1]),)
+
+        input_data = IMUInput( _imu_acc(imu_samples[-1]) * G_M_S2 / mean_norm, _imu_gyr(imu_samples[-1]),)
         dt = 0.0
         for idx in range(len(v_imu) - 1):
             head, tail = v_imu[idx], v_imu[idx + 1]
@@ -242,7 +235,9 @@ class ImuProcess:
 
             angvel_avr = 0.5 * (_imu_gyr(head) + _imu_gyr(tail))
             acc_avr = 0.5 * (_imu_acc(head) + _imu_acc(tail))
+
             acc_avr = acc_avr * G_M_S2 / mean_norm
+
             if head_t < last_imu_end: dt = tail_t - last_imu_end
             else: dt = tail_t - head_t
 
@@ -259,17 +254,16 @@ class ImuProcess:
 
             offset_t = tail_t - pcl_beg_time
             self.IMUpose.append(
-                IMUPose(
-                    offset_t,
-                    self.acc_s_last.copy(),
-                    self.angvel_last.copy(),
-                    _state_vector(imu_state, "vel"),
-                    _state_vector(imu_state, "pos"),
-                    _rotation_matrix(imu_state.rot),
-                )
-            )
+                IMUPose(offset_t, self.acc_s_last.copy(), self.angvel_last.copy(), _state_vector(imu_state, "vel"), _state_vector(imu_state, "pos"), _rotation_matrix(imu_state.rot),))
 
-        dt = abs(pcl_end_time - imu_end_time)
+        dt = pcl_end_time - imu_end_time
+        if not np.isfinite(dt): raise ValueError("LiDAR end time and final IMU time must be finite.")
+        if dt < -1e-9:
+            raise ValueError(
+                "Final IMU timestamp is later than the LiDAR scan end; "
+                "check measurement synchronization."
+            )
+        dt = max(dt, 0.0)
         self._set_Q_diagonal_blocks()
         kf_state.predict(dt, self.Q, input_data, extrinsic_est)
         imu_state = deepcopy(kf_state.get_x())
